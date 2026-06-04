@@ -1,0 +1,131 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Smart Exam Invigilation System</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 12px; }
+    #video { width: 480px; height: 360px; background: #000; }
+    .alert { color: red; font-weight: bold; margin-top: 6px; }
+    #alerts { margin-top: 10px; max-height: 200px; overflow-y: auto; }
+  </style>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+</head>
+
+<body>
+  <h2>Smart Exam Invigilation (Video + Audio + Screen Monitor)</h2>
+
+  <video id="video" autoplay muted playsinline></video>
+  <div>Status: <span id="status">initializing...</span></div>
+  <div id="alerts"></div>
+
+  <script>
+    const videoElem = document.getElementById('video');
+    const statusEl = document.getElementById('status');
+    const alerts = document.getElementById('alerts');
+
+    function showAlert(text) {
+      const msg = document.createElement('div');
+      msg.className = 'alert';
+      msg.textContent = new Date().toLocaleTimeString() + ': ' + text;
+      alerts.prepend(msg);
+    }
+
+    async function sendEvent(type, data = {}) {
+      fetch('http://localhost:8000/events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type, ts: Date.now(), ...data })
+      }).catch(() => console.warn('Event send failed'));
+    }
+
+    // ====== FACE DETECTION ======
+    let lastFaceSeen = Date.now();
+    const faceMesh = new FaceMesh({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
+    });
+    faceMesh.setOptions({
+      maxNumFaces: 2,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+
+    faceMesh.onResults(results => {
+      const faces = results.multiFaceLandmarks?.length || 0;
+      if (faces > 0) {
+        lastFaceSeen = Date.now();
+        statusEl.textContent = `Faces detected: ${faces}`;
+      } else {
+        statusEl.textContent = 'No face detected';
+      }
+      if (faces >= 2) {
+        showAlert('Multiple faces detected!');
+        sendEvent('multiple_faces', { faces });
+      }
+    });
+
+    const camera = new Camera(videoElem, {
+      onFrame: async () => await faceMesh.send({ image: videoElem }),
+      width: 640, height: 480
+    });
+    camera.start();
+
+    // If no face for 5 sec
+    setInterval(() => {
+      if (Date.now() - lastFaceSeen > 5000) {
+        showAlert('No face seen for >5 seconds!');
+        sendEvent('no_face');
+        lastFaceSeen = Date.now();
+      }
+    }, 1000);
+
+    // ====== AUDIO DETECTION ======
+    async function setupAudio() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const audioCtx = new AudioContext();
+        const source = audioCtx.createMediaStreamSource(stream);
+        const analyser = audioCtx.createAnalyser();
+        const dataArray = new Uint8Array(analyser.frequencyBinCount);
+        source.connect(analyser);
+
+        let talking = false;
+        setInterval(() => {
+          analyser.getByteFrequencyData(dataArray);
+          let volume = dataArray.reduce((a, b) => a + b, 0) / dataArray.length;
+          if (volume > 45 && !talking) {
+            talking = true;
+            showAlert('Noise detected! Someone may be talking.');
+            sendEvent('noise_detected', { volume });
+          } else if (volume < 25) {
+            talking = false;
+          }
+        }, 1000);
+      } catch (err) {
+        showAlert('Microphone access denied.');
+        console.error(err);
+      }
+    }
+    setupAudio();
+
+    // ====== SPLIT SCREEN / TAB SWITCH DETECTION ======
+    let tabVisible = true;
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        tabVisible = false;
+        showAlert('You switched tab or opened another screen!');
+        sendEvent('tab_switched');
+      } else {
+        tabVisible = true;
+      }
+    });
+
+    window.addEventListener('blur', () => {
+      showAlert('Window not active! Possibly split-screen or minimized.');
+      sendEvent('split_screen_or_minimized');
+    });
+  </script>
+</body>
+</html>
